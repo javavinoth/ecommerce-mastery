@@ -1,0 +1,1225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>E-Commerce Engineering Playbook</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet"/>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Inter',sans-serif;background:#020617;color:#e2e8f0;overflow:hidden;height:100vh}
+#root{height:100vh}
+::-webkit-scrollbar{width:6px}
+::-webkit-scrollbar-track{background:#0a0f1a}
+::-webkit-scrollbar-thumb{background:#1e293b;border-radius:3px}
+::-webkit-scrollbar-thumb:hover{background:#334155}
+input:focus{border-color:#3b82f6 !important;outline:none}
+pre{tab-size:2}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const CASE_STUDIES = [
+  {
+    id: "order-cancellation",
+    category: "Order & Payment",
+    title: "Order Cancellation Flow",
+    companies: ["Amazon", "Flipkart", "Swiggy"],
+    difficulty: "Hard",
+    icon: "✕",
+    summary: "How large-scale e-commerce platforms handle order cancellations across distributed microservices with payment reversals, inventory release, and seller notifications.",
+    problem: "A customer clicks 'Cancel Order' on a ₹2,500 order that's already been payment-captured and inventory-reserved. The order is in 'Processing' state. The system must atomically: reverse/refund the payment, release reserved inventory back to available stock, notify the seller, update analytics, trigger customer communication — all without data inconsistency even if any step fails midway.",
+    architecture: `┌─────────────┐     ┌──────────────────┐     ┌─────────────────┐
+│  API Gateway │────▶│  Order Service    │────▶│  Saga Orchestr. │
+└─────────────┘     └──────────────────┘     └────────┬────────┘
+                                                       │
+                    ┌──────────────────────────────────┼──────────────────┐
+                    │                                  │                  │
+              ┌─────▼──────┐    ┌──────────────┐  ┌───▼────────┐  ┌─────▼─────┐
+              │  Payment    │    │  Inventory   │  │  Seller    │  │ Notif.   │
+              │  Service    │    │  Service     │  │  Service   │  │ Service  │
+              └─────┬──────┘    └──────┬───────┘  └────────────┘  └──────────┘
+                    │                  │
+              ┌─────▼──────┐    ┌──────▼───────┐
+              │  Razorpay/ │    │  Redis +     │
+              │  Stripe    │    │  PostgreSQL  │
+              └────────────┘    └──────────────┘`,
+    flow: [
+      { step: 1, action: "Cancel Request Received", detail: "API Gateway receives POST /orders/{id}/cancel. Idempotency key checked in Redis to prevent duplicate cancellations. Request validated — is the order in a cancellable state? (Placed, Confirmed, Processing → Yes. Shipped, Delivered → No)", system: "Order Service" },
+      { step: 2, action: "Order State Transition", detail: "Order status changed to CANCELLATION_IN_PROGRESS using optimistic locking (version field). This prevents race conditions where a seller might simultaneously mark the order as 'Shipped'. If version conflict → reject cancellation.", system: "Order DB (PostgreSQL)" },
+      { step: 3, action: "Saga Orchestrator Triggered", detail: "A CancelOrderSaga is initiated. This is a Saga pattern (not 2PC) because we're across microservices. The orchestrator publishes ordered compensating commands. Each step has a compensating action if it fails.", system: "Saga Orchestrator" },
+      { step: 4, action: "Payment Refund Initiated", detail: "Payment Service calls Razorpay/Stripe Refund API. Refund is ASYNC — payment gateway returns refund_id with status 'processing'. We store this and poll/webhook for completion. If refund fails → retry with exponential backoff (max 3 attempts).", system: "Payment Service" },
+      { step: 5, action: "Inventory Released", detail: "Inventory Service receives 'release_reservation' command. The reserved_quantity for SKU is decremented and available_quantity is incremented in a single atomic DB transaction. For Redis-cached inventory, both Redis and PostgreSQL are updated.", system: "Inventory Service" },
+      { step: 6, action: "Seller & Customer Notified", detail: "Seller Service pushes cancellation event to seller's dashboard via WebSocket. Notification service sends push notification, email with refund timeline, SMS. Each channel is fire-and-forget with DLQ for failures.", system: "Notification Service" },
+      { step: 7, action: "Saga Completed", detail: "Orchestrator marks saga as COMPLETED. Order status → CANCELLED. If any step failed, compensating transactions execute in reverse. If inventory release failed after refund → refund stands, manual ticket raised for inventory reconciliation.", system: "Saga Orchestrator" }
+    ],
+    keyPatterns: [
+      { pattern: "Saga Pattern (Orchestration)", why: "Ensures distributed transaction consistency across services without 2PC. Each step has a compensating action. Orchestrator maintains saga state in DB." },
+      { pattern: "Idempotency Keys", why: "Customer might double-tap cancel button. Redis stores cancel request hash for 24h. Second request returns same response without re-executing." },
+      { pattern: "Optimistic Locking", why: "ORDER table has a 'version' column. UPDATE orders SET status='CANCELLING', version=version+1 WHERE id=? AND version=?. If affected rows = 0 → concurrent modification detected." },
+      { pattern: "Dead Letter Queue", why: "If notification service fails after 3 retries, message goes to DLQ. Operations team monitors DLQ. Customer still gets refund even if notification fails." },
+      { pattern: "State Machine", why: "Order moves through well-defined states. Invalid transitions are rejected at the application layer." }
+    ],
+    interviewQA: [
+      { q: "What happens if the refund succeeds but inventory release fails?", a: "The saga orchestrator detects the failure. Since refund already succeeded (can't 'un-refund'), we don't compensate the refund. Instead: 1) Retry inventory release with backoff, 2) If retries exhausted, raise alert and create manual reconciliation ticket, 3) Order still marked CANCELLED for customer. Customer experience is prioritized over internal consistency." },
+      { q: "How do you handle cancellation when the order is already shipped?", a: "We don't allow direct cancellation post-shipment. API checks order state, returns 409 Conflict. Customer redirected to 'Return' flow. Race condition handled with optimistic locking — whichever write succeeds first wins. Also have a short grace period (~2 min) where even 'Shipped' orders can be intercepted if logistics partner hasn't picked up." },
+      { q: "Why Saga over 2PC (Two-Phase Commit)?", a: "2PC requires all participants to lock resources simultaneously — doesn't scale across microservices with different DBs and external payment gateways. Saga allows each service to commit independently and uses compensating transactions for rollback. Trade-off: eventual consistency instead of strong consistency, but more resilient and performant." }
+    ],
+    javaSnippet: `@Service
+public class CancelOrderSaga {
+    @Autowired private OrderRepository orderRepo;
+    @Autowired private PaymentServiceClient paymentClient;
+    @Autowired private InventoryServiceClient inventoryClient;
+    @Autowired private KafkaTemplate<String, OrderEvent> kafka;
+    
+    @Transactional
+    public CancelResult execute(String orderId, String idempotencyKey) {
+        // Step 1: Idempotency check
+        if (redisTemplate.hasKey("cancel:" + idempotencyKey)) {
+            return CancelResult.alreadyProcessed();
+        }
+        
+        // Step 2: Optimistic lock - transition state
+        int updated = orderRepo.updateStatusWithVersion(
+            orderId, OrderStatus.CANCELLATION_IN_PROGRESS,
+            List.of(OrderStatus.PLACED, OrderStatus.CONFIRMED, OrderStatus.PROCESSING)
+        );
+        if (updated == 0) throw new OrderNotCancellableException(orderId);
+        
+        // Step 3: Create saga record
+        SagaExecution saga = SagaExecution.builder()
+            .orderId(orderId).type(SagaType.CANCEL_ORDER)
+            .status(SagaStatus.STARTED).build();
+        sagaRepo.save(saga);
+        
+        try {
+            // 4a: Refund payment
+            RefundResponse refund = paymentClient.initiateRefund(orderId, RefundType.FULL);
+            saga.markStepComplete("PAYMENT_REFUND", refund.getRefundId());
+            
+            // 4b: Release inventory
+            inventoryClient.releaseReservation(orderId);
+            saga.markStepComplete("INVENTORY_RELEASE", null);
+            
+            // 4c: Publish event for async consumers
+            kafka.send("order-events", OrderEvent.cancelled(orderId));
+            saga.setStatus(SagaStatus.COMPLETED);
+            orderRepo.updateStatus(orderId, OrderStatus.CANCELLED);
+            
+        } catch (PaymentRefundException e) {
+            saga.setStatus(SagaStatus.FAILED);
+            orderRepo.updateStatus(orderId, OrderStatus.CONFIRMED);
+            throw new CancellationFailedException("Refund failed", e);
+        } catch (InventoryReleaseException e) {
+            saga.setStatus(SagaStatus.PARTIALLY_COMPLETED);
+            alertService.raiseP2Alert("Inventory release failed", orderId);
+            orderRepo.updateStatus(orderId, OrderStatus.CANCELLED);
+        }
+        
+        redisTemplate.opsForValue().set("cancel:" + idempotencyKey, "done", 24, TimeUnit.HOURS);
+        sagaRepo.save(saga);
+        return CancelResult.success(saga);
+    }
+}`
+  },
+  {
+    id: "order-tracking",
+    category: "Order & Payment",
+    title: "Real-Time Order Tracking",
+    companies: ["Zomato", "Swiggy", "Amazon", "Dunzo"],
+    difficulty: "Hard",
+    icon: "📍",
+    summary: "How food delivery and e-commerce platforms track orders in real-time from placement to delivery, with live GPS location updates, ETAs, and status transitions.",
+    problem: "Customer places an order on a quick-commerce platform. They need real-time status updates: Order Placed → Confirmed → Packed → Rider Assigned → Picked Up → In Transit → Delivered. Once a rider is assigned, customer sees live GPS updating every 3-5 seconds. System handles 500K concurrent active orders with 2M+ location pings per minute.",
+    architecture: `┌─────────────┐     ┌──────────────┐     ┌───────────────┐
+│  Mobile App │◀────│  WebSocket   │◀────│  Tracking     │
+│  (Customer) │     │  Gateway     │     │  Service      │
+└─────────────┘     └──────────────┘     └───────┬───────┘
+                                                  │
+     ┌──────────────────────┬─────────────────────┤
+     │                      │                     │
+┌────▼─────┐         ┌─────▼──────┐     ┌────────▼──────┐
+│  Rider   │────────▶│  Location  │     │  ETA Engine   │
+│  App     │         │  Ingestion │     │  (ML Model)   │
+│  (GPS)   │         │  → Kafka   │     └───────────────┘
+└──────────┘         └─────┬──────┘
+                           │
+                    ┌──────▼───────┐
+                    │  Redis Geo   │
+                    └──────────────┘`,
+    flow: [
+      { step: 1, action: "Order Placed Event", detail: "Order Service publishes 'ORDER_PLACED' to Kafka topic 'order-status-updates'. Tracking Service creates tracking record. Customer's app establishes WebSocket connection.", system: "Order Service → Kafka" },
+      { step: 2, action: "State Machine Transitions", detail: "Each status change is published as event. State Machine validates transitions — can't go from 'Placed' to 'Delivered' directly. Each valid transition triggers: DB update, WebSocket push, analytics event.", system: "State Machine Service" },
+      { step: 3, action: "Rider Assignment", detail: "When order is packed, Rider Allocation finds nearest available rider using Redis GEORADIUS. Factors: distance, rider rating, current load. Assignment published as event → customer sees 'Rider assigned'.", system: "Rider Allocation Service" },
+      { step: 4, action: "Live Location Ingestion", detail: "Rider app sends GPS every 3-5 seconds via HTTP/2. Location Ingestion dumps to Kafka immediately (rider_id as partition key for ordering). ~2M pings/min. Each ping: {rider_id, lat, lng, timestamp, accuracy, speed, bearing}.", system: "Location Ingestion → Kafka" },
+      { step: 5, action: "Location Processing", detail: "Consumer reads from Kafka, updates Redis GEOADD for current position. Only latest position in Redis (hot data). Historical trail to TimescaleDB. Stale locations (>30s) discarded. Kalman filter smooths GPS data.", system: "Redis GEO + TimescaleDB" },
+      { step: 6, action: "Push to Customer", detail: "Tracking Service polls Redis every 3s for rider location. Pushed via WebSocket: {lat, lng, eta_minutes, distance_km}. Client-side interpolation smooths animation between updates.", system: "WebSocket Gateway" },
+      { step: 7, action: "ETA Calculation", detail: "ML model recalculates every 30s using: current location, traffic, historical delivery times, prep time patterns. ETA is a range (12-15 min). Displayed with confidence level.", system: "ETA Engine" }
+    ],
+    keyPatterns: [
+      { pattern: "WebSocket with Fallback", why: "Primary: WebSocket for real-time push. Fallback: SSE if WebSocket blocked. Last resort: polling every 10s. Connection manager handles reconnects." },
+      { pattern: "Redis GEO", why: "GEOADD/GEORADIUS for spatial queries. O(log(N)) updates. Sub-ms reads. Supports finding nearest riders within radius." },
+      { pattern: "Kafka Partitioning by Rider ID", why: "All location events for a rider go to same partition → guaranteed ordering. Prevents out-of-order GPS points." },
+      { pattern: "Client-Side Interpolation", why: "Server sends location every 3-5s. Client uses Bezier curves to animate smoothly between points. Gives illusion of real-time without overwhelming server." }
+    ],
+    interviewQA: [
+      { q: "How do you handle 2M location pings/min without killing the system?", a: "Three layers: 1) Rider app batches GPS and sends every 3-5s, 2) Location ingestion is stateless, dumps to Kafka immediately, 3) Kafka consumers process in parallel (64 partitions). Redis GEOADD handles 100K+ writes/sec per node. Only latest position in Redis — historical goes to cold storage async." },
+      { q: "What if rider's GPS is inaccurate?", a: "Kalman filter on server side to smooth data. Rules: speed > 150 km/h for bike → discard (GPS jump). Accuracy > 100m → use last known good. No update for 30s → show 'Location unavailable'. Also use road-snapping via map-matching." },
+      { q: "How do you scale WebSocket for 500K concurrent users?", a: "WebSocket Gateway horizontally scaled behind ALB with sticky sessions. Each instance ~50K connections. Redis Pub/Sub layer so any gateway can push to any customer. Mapping: {orderId → gatewayInstance → connectionId} in Redis." }
+    ],
+    javaSnippet: `@Service
+public class LocationTrackingService {
+    @Autowired private RedisTemplate<String, String> redis;
+    @Autowired private SimpMessagingTemplate wsTemplate;
+
+    @KafkaListener(topics = "rider-locations", concurrency = "16")
+    public void processLocation(@Payload RiderLocationEvent event) {
+        if (event.getAccuracy() > 100 || isGpsJump(event)) return;
+        
+        // Update Redis GEO
+        redis.opsForGeo().add("rider:locations",
+            new Point(event.getLng(), event.getLat()), event.getRiderId());
+        
+        // Store metadata with TTL
+        redis.opsForHash().putAll("rider:meta:" + event.getRiderId(),
+            Map.of("lat", String.valueOf(event.getLat()),
+                   "lng", String.valueOf(event.getLng()),
+                   "speed", String.valueOf(event.getSpeed()),
+                   "ts", String.valueOf(event.getTimestamp())));
+        redis.expire("rider:meta:" + event.getRiderId(), 5, TimeUnit.MINUTES);
+        
+        // Push to active orders via WebSocket
+        Set<String> orders = redis.opsForSet()
+            .members("rider:orders:" + event.getRiderId());
+        for (String orderId : orders) {
+            ETAResult eta = etaService.calculate(event, orderCache.get(orderId));
+            wsTemplate.convertAndSend("/topic/tracking/" + orderId,
+                TrackingUpdate.builder()
+                    .orderId(orderId).riderLat(event.getLat())
+                    .riderLng(event.getLng()).etaMinutes(eta.getMinutes())
+                    .build());
+        }
+    }
+    
+    private boolean isGpsJump(RiderLocationEvent event) {
+        Map<Object, Object> last = redis.opsForHash()
+            .entries("rider:meta:" + event.getRiderId());
+        if (last.isEmpty()) return false;
+        double dist = haversine(Double.parseDouble((String) last.get("lat")),
+            Double.parseDouble((String) last.get("lng")), event.getLat(), event.getLng());
+        double timeSec = (event.getTimestamp() - Long.parseLong((String) last.get("ts"))) / 1000.0;
+        return (dist / timeSec) * 3600 > 150; // >150 km/h = GPS jump
+    }
+}`
+  },
+  {
+    id: "flash-sale",
+    category: "Inventory & Concurrency",
+    title: "Flash Sale / High-Traffic Launch",
+    companies: ["Xiaomi", "Flipkart", "Amazon"],
+    difficulty: "Expert",
+    icon: "⚡",
+    summary: "How platforms handle millions of concurrent users competing for limited inventory during flash sales, without overselling or crashing.",
+    problem: "Xiaomi launches a phone at ₹12,999. Only 100K units. Sale at 12:00 PM. 5M users hit 'Buy Now' in first 10 seconds. Must: serve all 5M requests, ensure exactly 100K sold (no overselling), handle payment failures (release stock), provide fair access.",
+    architecture: `                    ┌─────────────────┐
+                    │   CDN (Static)  │
+                    └────────┬────────┘
+                             │
+┌─────────────┐     ┌───────▼────────┐     ┌──────────────┐
+│  5M Users   │────▶│  Rate Limiter  │────▶│  Virtual     │
+└─────────────┘     │  + WAF         │     │  Queue       │
+                    └────────────────┘     └──────┬───────┘
+                                                  │
+                                           ┌──────▼───────┐
+                                           │  Redis Lua   │
+                                           │  (Atomic     │
+                                           │   Stock)     │
+                                           └──────┬───────┘
+                                                  │
+                                    ┌─────────────┼─────────┐
+                                    │             │         │
+                              ┌─────▼───┐  ┌─────▼───┐ ┌───▼─────┐
+                              │ Payment │  │  Order  │ │  Cart   │
+                              └─────────┘  └─────────┘ └─────────┘`,
+    flow: [
+      { step: 1, action: "Pre-Sale Prep (T-24h)", detail: "Static assets cached on CDN. Product page is static HTML with countdown — no backend calls until sale starts. Inventory pre-loaded into Redis: SET flash:sku:X 100000. Auto-scaling: ECS 50 → 500 instances. Load test with 2x expected traffic.", system: "DevOps" },
+      { step: 2, action: "Virtual Queue", detail: "At 12:00, users enter virtual waiting room with random queue position. Converts 5M simultaneous into controlled stream ~10K/sec. Users see position and ETA. Reduces backend load 500x.", system: "Queue Service" },
+      { step: 3, action: "Token + Rate Limiting", detail: "Dequeued users get time-limited purchase token (10-min TTL in Redis). Max 10K concurrent checkout sessions. Per-user: 1 purchase attempt per sale event.", system: "Rate Limiter" },
+      { step: 4, action: "Atomic Stock Reservation (Redis Lua)", detail: "Redis Lua script atomically: CHECK stock > 0 → DECREMENT → ADD to reserved set with TTL. Single atomic op — no race condition. Stock = 0 → 'SOLD_OUT' instantly. Executes in ~0.1ms. Reserved stock has 10-min TTL — auto-releases if payment not completed.", system: "Redis Lua" },
+      { step: 5, action: "Payment Processing", detail: "User has 10 min to complete payment. Success → reservation converted to confirmed order. Failure/timeout → Redis TTL expires → stock auto-incremented back.", system: "Payment Service" },
+      { step: 6, action: "Stock Recycling", detail: "Background job every 30s scans expired reservations. Released stock goes back to pool. Typically recovers 15-20% of initial stock from payment failures.", system: "Scheduler" },
+      { step: 7, action: "Graceful Degradation", detail: "Redis unavailable → circuit breaker → sale paused. Payment slow → extend reservation TTL. Non-essential services (recommendations, reviews) disabled during sale.", system: "Circuit Breaker" }
+    ],
+    keyPatterns: [
+      { pattern: "Redis Lua Script", why: "Executes atomically — no interleaving. Eliminates CHECK-THEN-ACT race condition. 10-100x faster than WATCH/MULTI under contention." },
+      { pattern: "Virtual Queue / Waiting Room", why: "Converts thundering herd into controlled stream. Fair — randomized, not fastest-network-wins. Shows progress to reduce rage-refreshes." },
+      { pattern: "TTL-Based Reservation", why: "Auto-expires if payment not completed. Self-healing — even if release job crashes, TTL ensures stock returns. O(1) operation." },
+      { pattern: "Circuit Breaker", why: "Resilience4j wraps external calls. 50% failure in 10s → circuit opens → fast-fail 30s → half-open test. Prevents cascade." }
+    ],
+    interviewQA: [
+      { q: "How do you prevent overselling with 5M concurrent requests?", a: "Inventory check + decrement is a single Redis Lua script: atomic, no race condition. Lua in Redis is single-threaded. Combined with virtual queue (Redis handles ~10K/sec, not 5M), guarantees exactly 100K sold." },
+      { q: "What if Redis goes down during flash sale?", a: "1) Redis Cluster with 3+ replicas and auto-failover, 2) If completely unavailable, circuit breaker trips → 'Sale paused', 3) Fallback: PostgreSQL SELECT FOR UPDATE SKIP LOCKED (slower but functional), 4) Pre-sale snapshot to PostgreSQL as backup." },
+      { q: "How is this different from normal add-to-cart?", a: "Normal: optimistic — add to cart, reserve at checkout. Flash sale: pessimistic — reserve BEFORE cart, hard TTL. Normal: eventual consistency fine. Flash sale: strong consistency required. Completely different architectural patterns." }
+    ],
+    javaSnippet: `@Service
+public class FlashSaleService {
+    private static final String LUA_RESERVE = """
+        local stock = tonumber(redis.call('get', KEYS[1]))
+        if stock == nil or stock <= 0 then return -1 end
+        local existing = redis.call('get', KEYS[2])
+        if existing then return -2 end
+        redis.call('decr', KEYS[1])
+        redis.call('set', KEYS[2], ARGV[1], 'EX', ARGV[2])
+        redis.call('sadd', KEYS[3], ARGV[1])
+        return tonumber(redis.call('get', KEYS[1]))
+        """;
+
+    public ReservationResult reserveStock(String saleId, String skuId, String userId) {
+        String stockKey = "flash:" + saleId + ":stock:" + skuId;
+        String userKey = "flash:" + saleId + ":user:" + userId;
+        String reservedKey = "flash:" + saleId + ":reserved";
+        
+        Long result = redis.execute(reserveScript,
+            List.of(stockKey, userKey, reservedKey), userId, "600");
+        
+        return switch (result.intValue()) {
+            case -1 -> ReservationResult.soldOut();
+            case -2 -> ReservationResult.duplicate();
+            default -> ReservationResult.reserved(result, 600);
+        };
+    }
+
+    @Scheduled(fixedRate = 30_000)
+    public void recycleExpiredReservations() {
+        Set<String> activeSales = redis.keys("flash:*:stock:*");
+        for (String stockKey : activeSales) {
+            String saleId = extractSaleId(stockKey);
+            Set<String> reserved = redis.opsForSet()
+                .members("flash:" + saleId + ":reserved");
+            for (String userId : reserved) {
+                String userKey = "flash:" + saleId + ":user:" + userId;
+                if (!Boolean.TRUE.equals(redis.hasKey(userKey))) {
+                    redis.opsForValue().increment(stockKey);
+                    redis.opsForSet().remove("flash:" + saleId + ":reserved", userId);
+                }
+            }
+        }
+    }
+}`
+  },
+  {
+    id: "cart-checkout",
+    category: "Order & Payment",
+    title: "Cart → Checkout → Order Pipeline",
+    companies: ["Amazon", "Shopify", "Flipkart"],
+    difficulty: "Hard",
+    icon: "🛒",
+    summary: "How e-commerce handles the critical cart-to-checkout-to-order pipeline with pricing consistency, inventory validation, and payment orchestration.",
+    problem: "User has 5 items worth ₹8,500 with 10% coupon. Between adding to cart and clicking checkout: 1 item went out of stock, price of another changed, coupon expired. System must validate everything, handle payment, create order, handle partial failures — all in under 3 seconds.",
+    architecture: `┌──────────┐  ┌──────────────┐  ┌────────────────┐  ┌─────────────┐
+│  Client  │─▶│  Cart Service│─▶│  Checkout Svc  │─▶│  Order Svc  │
+└──────────┘  └──────┬───────┘  └───────┬────────┘  └──────┬──────┘
+                     │                  │                   │
+              ┌──────▼───────┐  ┌───────▼────────┐  ┌──────▼──────┐
+              │  Pricing     │  │  Inventory     │  │  Payment    │
+              │  Engine      │  │  Service       │  │  Service    │
+              └──────────────┘  └────────────────┘  └─────────────┘`,
+    flow: [
+      { step: 1, action: "Cart Validation", detail: "On 'Proceed to Checkout', re-validates every item: in stock? price changed? seller active? Changed items flagged to user with diff. Must acknowledge before proceeding.", system: "Cart Service" },
+      { step: 2, action: "Pricing Recalculation", detail: "Pricing Engine recalculates entire cart: base prices, discounts, coupons, tax (GST), shipping. Coupon validation checks expiry, usage limit, min cart value. Final breakdown locked for 15 min (Redis TTL).", system: "Pricing Engine" },
+      { step: 3, action: "Soft Inventory Reservation", detail: "Checkout creates soft reservations for all items — stock decremented from available but not committed. If any fails → user notified, item removed. 15-min TTL matching price lock.", system: "Inventory Service" },
+      { step: 4, action: "Checkout Session", detail: "Checkout session created with: validated cart snapshot, locked prices, reservations, address, payment method. Stored in Redis + PostgreSQL. This is the source of truth for order creation.", system: "Checkout Service" },
+      { step: 5, action: "Payment", detail: "Payment intent created with gateway. Idempotency key = checkout_session_id to prevent double charges.", system: "Payment Service" },
+      { step: 6, action: "Order Creation", detail: "On payment webhook: verify signature, verify amount matches session, convert soft → hard reservation, create order, generate order ID. All in single DB transaction with SELECT FOR UPDATE on checkout session.", system: "Order Service" },
+      { step: 7, action: "Post-Order Events", detail: "Order created event to Kafka. Consumers: seller notification, email, analytics, fraud check, loyalty points. All async.", system: "Kafka" }
+    ],
+    keyPatterns: [
+      { pattern: "Price Lock with TTL", why: "Prevents bait-and-switch during checkout. Locked price is what customer pays. If TTL expires, must restart with new prices." },
+      { pattern: "Checkout Session as Source of Truth", why: "Single immutable record of what was validated. Order created from snapshot, not re-querying. Prevents TOCTOU bugs." },
+      { pattern: "Webhook Idempotency", why: "Payment gateways may send duplicate webhooks. checkout_session_id as idempotency key. Second webhook → existing order returned." },
+      { pattern: "Soft → Hard Reservation", why: "Two-phase: hold with TTL → permanent deduction after payment. Handles 85%+ cart abandonment without permanently locking inventory." }
+    ],
+    interviewQA: [
+      { q: "What if payment succeeds but order creation fails?", a: "Most critical failure scenario. 1) Retry 3 times with exponential backoff, 2) Record in 'pending_settlements' table, 3) Reconciliation job every 5 min matches payments without orders, 4) Auto-refund if no order within 1 hour. Customer sees 'Order processing'. Rare (<0.01%) but must handle." },
+      { q: "How handle 2 users checking out the same last item?", a: "Inventory reservation is atomic (Redis Lua or SELECT FOR UPDATE). First user gets it, second gets 'Out of stock' at checkout time. Prefer failing fast at checkout over failing at payment." }
+    ],
+    javaSnippet: `@Service @Transactional
+public class CheckoutService {
+    public CheckoutSession createSession(String userId, CheckoutRequest req) {
+        Cart cart = cartService.getCart(userId);
+        
+        // 1. Parallel validation
+        List<CompletableFuture<ValidationResult>> futures = cart.getItems().stream()
+            .map(item -> CompletableFuture.supplyAsync(() -> validateItem(item)))
+            .toList();
+        List<ValidationResult> results = futures.stream().map(CompletableFuture::join).toList();
+        
+        List<CartItemChange> changes = results.stream()
+            .filter(r -> !r.isValid()).map(ValidationResult::toChange).toList();
+        if (!changes.isEmpty()) throw new CartChangedException(changes);
+        
+        // 2. Lock prices (15-min TTL)
+        PricingSnapshot pricing = pricingEngine.calculateAndLock(cart, req.getCouponCode());
+        
+        // 3. Reserve inventory (all-or-nothing)
+        ReservationGroup reservation = inventoryService.reserveAll(
+            cart.getItems().stream()
+                .map(i -> new ReservationRequest(i.getSkuId(), i.getQuantity())).toList(),
+            Duration.ofMinutes(15));
+        
+        // 4. Create session
+        CheckoutSession session = CheckoutSession.builder()
+            .id(UUID.randomUUID().toString()).userId(userId)
+            .cartSnapshot(cart.snapshot()).pricingSnapshot(pricing)
+            .reservationId(reservation.getId()).address(req.getAddress())
+            .expiresAt(Instant.now().plusSeconds(900))
+            .status(CheckoutStatus.PENDING_PAYMENT).build();
+        
+        checkoutRepo.save(session);
+        redisTemplate.opsForValue().set("checkout:" + session.getId(),
+            objectMapper.writeValueAsString(session), 15, TimeUnit.MINUTES);
+        return session;
+    }
+
+    @Retryable(maxAttempts = 3, backoff = @Backoff(delay = 1000, multiplier = 2))
+    public Order confirmOrder(String sessionId, PaymentConfirmation payment) {
+        Optional<Order> existing = orderRepo.findByCheckoutSessionId(sessionId);
+        if (existing.isPresent()) return existing.get(); // Idempotent
+        
+        CheckoutSession session = checkoutRepo.findByIdForUpdate(sessionId).orElseThrow();
+        if (!payment.getAmount().equals(session.getPricingSnapshot().getTotal()))
+            throw new PaymentMismatchException();
+        
+        inventoryService.confirmReservation(session.getReservationId());
+        Order order = orderFactory.createFromSession(session, payment);
+        orderRepo.save(order);
+        kafka.send("order-events", OrderEvent.created(order));
+        return order;
+    }
+}`
+  },
+  {
+    id: "search-catalog",
+    category: "Product Catalog",
+    title: "Product Search & Catalog at Scale",
+    companies: ["Amazon", "Flipkart", "Myntra", "Meesho"],
+    difficulty: "Hard",
+    icon: "🔍",
+    summary: "How e-commerce builds searchable product catalogs with faceted search, autocomplete, ranking, and 50M+ SKUs across thousands of sellers.",
+    problem: "Marketplace has 50M products, 500K sellers. User searches 'blue running shoes under 3000'. Expects: results in <200ms, faceted filters, autocomplete, personalized ranking, real-time stock status. Catalog handles 100K writes/day.",
+    architecture: `┌──────────┐  ┌──────────────┐  ┌────────────────┐
+│  Client  │─▶│  Search API  │─▶│ Elasticsearch  │
+└──────────┘  └──────────────┘  └───────┬────────┘
+                                        │ (CDC sync)
+┌──────────────┐  ┌──────────────┐  ┌───▼────────────┐
+│  Seller      │─▶│  Catalog Svc │─▶│  Kafka (CDC)   │
+│  Portal      │  └──────┬───────┘  └───┬────────────┘
+└──────────────┘         │              │
+                  ┌──────▼───────┐  ┌───▼────────────┐
+                  │  PostgreSQL  │  │  Indexing       │
+                  │  (Source of  │  │  Pipeline       │
+                  │  Truth)      │  └────────────────┘
+                  └──────────────┘`,
+    flow: [
+      { step: 1, action: "Product Ingestion", detail: "Sellers add products via portal. Data validated, stored in PostgreSQL (source of truth). Product goes through moderation (auto ML + manual).", system: "Catalog Service" },
+      { step: 2, action: "CDC to Search Index", detail: "Debezium captures PostgreSQL WAL changes, streams to Kafka. Indexing Pipeline transforms and writes to Elasticsearch. Near real-time (~2-5s delay). Bulk for initial load, incremental for updates.", system: "Debezium → Kafka → Indexer" },
+      { step: 3, action: "Search Query Processing", detail: "'blue running shoes under 3000' parsed: tokens=['blue','running','shoes'], filter=[price<3000]. ES bool query: must (full-text), filter (price, stock), should (exact match boost). Handles synonyms, stemming, typos.", system: "Search API → ES" },
+      { step: 4, action: "Faceted Filtering", detail: "Aggregations alongside results: brand counts, size counts, price ranges. Update dynamically as filters applied. ES aggregations on keyword fields.", system: "ES Aggregations" },
+      { step: 5, action: "Ranking", detail: "Multi-factor: text relevance (BM25), sales velocity, conversion rate, seller rating, sponsored boost, freshness. Personalization re-ranks by user history. A/B tested models.", system: "Ranking Service" },
+      { step: 6, action: "Autocomplete", detail: "Separate lightweight index with edge n-gram tokenizer. 'blu' → 'blue shoes', 'bluetooth speaker'. Also: popular searches, category suggestions. Target: <50ms.", system: "ES Completion Suggester" }
+    ],
+    keyPatterns: [
+      { pattern: "CQRS", why: "Writes to PostgreSQL (normalized). Reads from ES (denormalized, fast). CDC keeps in sync. Each store optimized for its access pattern." },
+      { pattern: "Debezium CDC", why: "No dual-write problem. App writes only to PG. Debezium captures WAL → Kafka. No event loss, ordered, at-least-once." },
+      { pattern: "Denormalized Search Document", why: "ES document has all data for product card: title, price, image, rating. No joins at query time." },
+      { pattern: "Edge N-Gram for Autocomplete", why: "Tokenizes 'shoes' as ['s','sh','sho','shoe','shoes']. Fast prefix matching without wildcards." }
+    ],
+    interviewQA: [
+      { q: "How keep ES in sync with PostgreSQL?", a: "CDC via Debezium reads PG WAL, publishes to Kafka. Indexing consumer writes to ES. Advantages over dual-write: 1) No distributed transaction, 2) If ES down, events queue in Kafka, 3) Can replay for re-indexing. Trade-off: ~2-5s delay." },
+      { q: "How handle full re-index of 50M products?", a: "ES alias strategy: 1) Create 'products_v2' alongside live 'products_v1', 2) Bulk index all 50M (2-3 hours parallel), 3) Atomic alias swap, 4) Delete v1. Zero downtime. Live updates go to both during re-index." }
+    ],
+    javaSnippet: `@Service
+public class ProductSearchService {
+    public SearchResult search(ProductSearchRequest req) {
+        BoolQueryBuilder boolQuery = QueryBuilders.boolQuery();
+
+        if (req.getQuery() != null) {
+            boolQuery.must(QueryBuilders.multiMatchQuery(req.getQuery(),
+                "title^3", "title.ngram^1.5", "brand^2", "description", "category")
+                .type(MultiMatchQueryBuilder.Type.BEST_FIELDS)
+                .fuzziness(Fuzziness.AUTO));
+        }
+
+        if (req.getMinPrice() != null || req.getMaxPrice() != null)
+            boolQuery.filter(QueryBuilders.rangeQuery("price")
+                .gte(req.getMinPrice()).lte(req.getMaxPrice()));
+        if (req.getBrands() != null)
+            boolQuery.filter(QueryBuilders.termsQuery("brand.keyword", req.getBrands()));
+        boolQuery.filter(QueryBuilders.termQuery("inStock", true));
+
+        SearchSourceBuilder source = new SearchSourceBuilder()
+            .query(boolQuery).from(req.getPage() * req.getSize()).size(req.getSize())
+            .aggregation(AggregationBuilders.terms("brands").field("brand.keyword").size(20))
+            .aggregation(AggregationBuilders.terms("sizes").field("size.keyword"))
+            .aggregation(AggregationBuilders.range("price_ranges").field("price")
+                .addRange(0, 1000).addRange(1000, 3000)
+                .addRange(3000, 5000).addRange(5000, Double.MAX_VALUE))
+            .sort(SortBuilders.scoreSort())
+            .sort(SortBuilders.fieldSort("salesVelocity").order(SortOrder.DESC));
+
+        return mapToSearchResult(esClient.search(
+            new SearchRequest("products").source(source), RequestOptions.DEFAULT));
+    }
+}`
+  },
+  {
+    id: "returns-refunds",
+    category: "Order & Payment",
+    title: "Returns, Refunds & Reverse Logistics",
+    companies: ["Amazon", "Flipkart", "Myntra"],
+    difficulty: "Hard",
+    icon: "↩️",
+    summary: "How e-commerce handles returns: request validation, pickup scheduling, quality check, refund processing, and inventory restocking.",
+    problem: "Customer received damaged laptop. Must: validate return eligibility, schedule pickup, QC at warehouse, process refund, manage reverse logistics, update inventory — keeping customer informed throughout.",
+    architecture: `┌──────────┐  ┌──────────────┐  ┌────────────────┐
+│  Customer│─▶│  Return Svc  │─▶│  QC Service    │
+└──────────┘  └──────┬───────┘  └───────┬────────┘
+                     │                  │
+              ┌──────▼───────┐  ┌───────▼────────┐
+              │  Logistics   │  │  Refund Svc    │
+              └──────────────┘  └────────────────┘`,
+    flow: [
+      { step: 1, action: "Return Validation", detail: "Validates: within return window? Category returnable? Customer abuse threshold? Rules engine (Drools/custom) configurable per category/seller/tier.", system: "Return Service" },
+      { step: 2, action: "Approval & Pickup", detail: "Standard returns auto-approved. Damage claims: ML image classification + manual fallback. Reverse logistics triggered for pickup.", system: "Return + Logistics" },
+      { step: 3, action: "Quality Check", detail: "QC at return center: barcode scan (same item?), condition check, damage verification. Outcomes: APPROVED (full refund), PARTIAL (restocking fee), REJECTED (return to customer).", system: "QC Service" },
+      { step: 4, action: "Refund Processing", detail: "Based on QC: full refund to original payment, partial (restocking fee), or store credit. Timeline: UPI 1-2h, Card 5-7 days, COD → bank transfer.", system: "Refund Service" },
+      { step: 5, action: "Inventory Restock", detail: "Passes QC → restocked (may go to refurbished catalog). Damaged → liquidation/write-off. Seller debited for refund amount.", system: "Inventory Service" }
+    ],
+    keyPatterns: [
+      { pattern: "Rules Engine", why: "Return policies vary by category, seller, tier, geography. Rules engine lets business teams update without deployments." },
+      { pattern: "Return Abuse Detection", why: "Track return rate per customer. ML scores return requests. High-risk → QC before refund. Reduces fraud ~15%." },
+      { pattern: "Instant Refund (Risk-Based)", why: "ML risk score < threshold → refund before pickup. ~90% legitimate. Goodwill gained > 10% loss absorbed." }
+    ],
+    interviewQA: [
+      { q: "How do you handle 'instant refund'?", a: "Risk scoring: ML model evaluates customer history, item value, reason, photos. Low risk → refund immediately before pickup. If QC fails later, platform absorbs loss OR debits customer (rare, high-value). ~90% of instant refunds are legit — goodwill outweighs losses." }
+    ],
+    javaSnippet: `@Service
+public class ReturnService {
+    public ReturnResponse initiateReturn(ReturnRequest request) {
+        Order order = orderRepo.findById(request.getOrderId()).orElseThrow();
+        
+        // 1. Policy validation via rules engine
+        ReturnEligibility eligibility = policyEngine.evaluate(
+            order, request.getItemId(), request.getReason());
+        if (!eligibility.isEligible())
+            return ReturnResponse.rejected(eligibility.getRejectionReason());
+        
+        // 2. Abuse detection
+        AbuseScore abuseScore = abuseDetector.score(order.getUserId(), request);
+        if (abuseScore.isHighRisk()) return createReturnWithQCFirst(order, request);
+        
+        // 3. Create return
+        ReturnOrder returnOrder = ReturnOrder.builder()
+            .orderId(order.getId()).itemId(request.getItemId())
+            .reason(request.getReason()).status(ReturnStatus.APPROVED)
+            .refundType(eligibility.getRefundType()).build();
+        returnRepo.save(returnOrder);
+        
+        // 4. Instant refund if eligible
+        if (eligibility.isInstantRefundEligible() && !abuseScore.isHighRisk())
+            refundService.processRefund(returnOrder, RefundTiming.INSTANT);
+        
+        // 5. Schedule pickup
+        logisticsService.schedulePickup(returnOrder);
+        return ReturnResponse.success(returnOrder);
+    }
+}`
+  },
+  {
+    id: "multi-seller",
+    category: "Product Catalog",
+    title: "Multi-Seller Marketplace Architecture",
+    companies: ["Amazon", "Flipkart", "Meesho"],
+    difficulty: "Hard",
+    icon: "🏪",
+    summary: "How marketplaces handle multiple sellers, Buy Box algorithms, split orders, and seller performance management.",
+    problem: "10 sellers offer the same iPhone 15. Platform must: decide Buy Box winner, split multi-seller carts into sub-orders, handle independent fulfillment, manage seller compliance and quality.",
+    architecture: `┌──────────┐  ┌──────────┐  ┌──────────┐
+│ Seller A │  │ Seller B │  │ Seller C │
+└────┬─────┘  └────┬─────┘  └────┬─────┘
+     └──────────────┼──────────────┘
+                    │
+             ┌──────▼───────┐    ┌──────────────┐
+             │  Catalog Svc │───▶│  Buy Box      │
+             └──────┬───────┘    │  Algorithm    │
+                    │            └──────────────┘
+             ┌──────▼───────┐
+             │  Product     │    ┌──────────────┐
+             │  (Canonical) │───▶│  Offers      │
+             └──────────────┘    └──────────────┘`,
+    flow: [
+      { step: 1, action: "Product-Offer Separation", detail: "Key model: PRODUCT (canonical — title, images, specs) vs OFFER (seller-specific — price, stock, shipping). One product, many offers. Sellers create offers against existing products (matched by UPC/EAN).", system: "Catalog" },
+      { step: 2, action: "Buy Box Algorithm", detail: "Default seller on product page. Factors: price (35%), seller rating (25%), fulfillment speed (20%), stock (10%), history (10%). Recalculated every 15 min. Others shown in 'Other sellers'.", system: "Buy Box Service" },
+      { step: 3, action: "Order Splitting", detail: "Multi-seller cart splits into sub-orders per seller. Each has own fulfillment, tracking, return policy. Parent order ties them for customer view.", system: "Order Service" },
+      { step: 4, action: "Seller Performance", detail: "Monitored: defect rate, late shipment, cancellation rate. Below threshold → warnings → suppression → suspension. Score affects Buy Box.", system: "Seller Performance" }
+    ],
+    keyPatterns: [
+      { pattern: "Product-Offer Model", why: "Foundational marketplace pattern. Separates 'what' from 'who sells it'. Enables price competition, unified search, seller-independent pages." },
+      { pattern: "Buy Box as Revenue Driver", why: "~80% of sales go through Buy Box winner. Incentivizes sellers to improve price, ratings, speed." },
+      { pattern: "Order Splitting", why: "Single customer order → N seller orders. Independently fulfillable, trackable, returnable." }
+    ],
+    interviewQA: [
+      { q: "How prevent fake/duplicate products?", a: "Multi-layer: 1) Catalog matching by UPC/EAN + fuzzy title, 2) ML image similarity detection, 3) Brand verification, 4) Post-listing auto moderation, 5) Customer report queue." }
+    ],
+    javaSnippet: `@Service
+public class BuyBoxService {
+    private static final Map<String, Double> WEIGHTS = Map.of(
+        "price", 0.35, "sellerRating", 0.25,
+        "fulfillmentSpeed", 0.20, "stockAvailability", 0.10, "sellerHistory", 0.10);
+
+    public Offer determineBuyBoxWinner(String productId) {
+        return offerRepo.findActiveByProductId(productId).stream()
+            .filter(o -> o.getStock() > 0)
+            .filter(o -> !o.getSeller().isSuspended())
+            .max(Comparator.comparingDouble(this::calculateScore))
+            .orElse(null);
+    }
+    
+    private double calculateScore(Offer offer) {
+        Seller seller = offer.getSeller();
+        double priceScore = 1.0 / (1 + offer.getPrice().doubleValue() / 1000);
+        double ratingScore = seller.getRating() / 5.0;
+        double speedScore = 1.0 / (1 + offer.getEstDeliveryDays());
+        double stockScore = offer.getStock() > 10 ? 1.0 : 0.5;
+        double historyScore = Math.min(1.0, seller.getCompletedOrders() / 10000.0);
+        
+        return priceScore * WEIGHTS.get("price") + ratingScore * WEIGHTS.get("sellerRating")
+            + speedScore * WEIGHTS.get("fulfillmentSpeed") + stockScore * WEIGHTS.get("stockAvailability")
+            + historyScore * WEIGHTS.get("sellerHistory");
+    }
+}`
+  },
+  {
+    id: "notification-pipeline",
+    category: "Reliability & Production",
+    title: "Transactional Notification Pipeline",
+    companies: ["Uber", "Zomato", "Amazon"],
+    difficulty: "Medium",
+    icon: "🔔",
+    summary: "How platforms reliably send 50M+ daily notifications across push, SMS, email, WhatsApp with channel fallbacks and rate limiting.",
+    problem: "50M notifications/day across 4 channels. Requirements: guaranteed delivery for critical (OTP, payment), channel preference per user, rate limiting, cost optimization (SMS expensive, push free).",
+    architecture: `┌──────────┐  ┌──────────┐  ┌──────────┐
+│ Order Svc│  │Payment Svc│  │ Auth Svc │
+└────┬─────┘  └────┬──────┘  └────┬─────┘
+     └──────────────┼──────────────┘
+                    │ Kafka Events
+             ┌──────▼───────┐
+             │ Notification │
+             │ Orchestrator │
+             └──────┬───────┘
+        ┌───────────┼───────────┐
+   ┌────▼────┐ ┌────▼────┐ ┌───▼─────┐
+   │Push/FCM │ │SMS/Twilio│ │Email/SES│
+   └─────────┘ └─────────┘ └─────────┘`,
+    flow: [
+      { step: 1, action: "Event Consumption", detail: "Consumes from Kafka topics. Event type maps to templates. ORDER_SHIPPED → 'Your order #{id} shipped!'", system: "Kafka Consumer" },
+      { step: 2, action: "Channel Selection", detail: "OTP → SMS only. Order update → Push first, SMS fallback. Marketing → Email only. User prefs respected. Priority: P0 (OTP) guaranteed, P1 best-effort, P2 no retry.", system: "Channel Router" },
+      { step: 3, action: "Template Rendering", detail: "Templates with placeholders, multi-language. Versioning for A/B testing.", system: "Template Engine" },
+      { step: 4, action: "Provider Dispatch", detail: "Push → FCM, SMS → Twilio/Gupshup (failover), Email → SES. Circuit breaker per provider. Batch for non-urgent.", system: "Provider Adapters" },
+      { step: 5, action: "Delivery Tracking", detail: "Webhook tracking: SENT → DELIVERED → READ. Failed → retry queue (max 3). Permanent failures (invalid number) → mark in profile.", system: "Delivery Tracker" }
+    ],
+    keyPatterns: [
+      { pattern: "Channel Fallback Chain", why: "Push → SMS → Email cascade. If push not delivered in 5 min, fall back to SMS for critical. Minimizes SMS costs." },
+      { pattern: "Rate Limiting per User", why: "Max 5/hour per user (excluding OTP). Redis sliding window counter. Prevents fatigue." },
+      { pattern: "Outbox Pattern", why: "Write to outbox table in same transaction as business op. Poller/CDC publishes to Kafka. Guarantees no lost notifications." }
+    ],
+    interviewQA: [
+      { q: "How ensure OTPs delivered within 5 seconds?", a: "Dedicated fast path: 1) Skip Kafka, direct sync call to SMS provider, 2) Dedicated connection pool, 3) If primary > 3s latency, fire simultaneously to secondary (first wins), 4) Pre-warmed connections, 5) Priority queue at provider (premium tier). Target: p95 < 5s." }
+    ],
+    javaSnippet: `@Service
+public class NotificationOrchestrator {
+    @KafkaListener(topics = {"order-events", "payment-events", "auth-events"})
+    public void onEvent(@Payload DomainEvent event) {
+        NotificationConfig config = configRegistry.getConfig(event.getType());
+        if (config == null) return;
+        
+        UserPreferences prefs = userPrefService.getPreferences(event.getUserId());
+        List<Channel> channels = channelRouter.route(
+            config.getPriority(), config.getChannels(), prefs);
+        
+        Map<String, String> vars = event.toTemplateVars();
+        for (Channel channel : channels) {
+            NotificationMessage msg = templateEngine.render(
+                config.getTemplateId(), channel, prefs.getLocale(), vars);
+            
+            if (!rateLimiter.allowNotification(event.getUserId(), channel, config.getPriority())) {
+                log.info("Rate limited: user={}, channel={}", event.getUserId(), channel);
+                continue;
+            }
+            dispatchService.send(msg, channel, config.getPriority());
+        }
+    }
+}`
+  },
+  {
+    id: "deployment-rollback",
+    category: "Reliability & Production",
+    title: "Zero-Downtime Deployments & Rollbacks",
+    companies: ["Netflix", "Amazon", "Uber"],
+    difficulty: "Medium",
+    icon: "🚀",
+    summary: "How platforms deploy 200+ microservices without downtime, detect bad releases within minutes, and rollback safely.",
+    problem: "New checkout service release causes 5% payment failures. Must: deploy without downtime, detect issue in minutes, auto-rollback, ensure no data loss for in-flight orders.",
+    architecture: `┌──────────────┐  ┌──────────────┐  ┌──────────────┐
+│  CI/CD       │─▶│  Blue-Green  │─▶│  Canary      │
+│  Pipeline    │  │  Deployment  │  │  Analysis    │
+└──────────────┘  └──────┬───────┘  └──────┬───────┘
+                         │                 │
+                  ┌──────▼───────┐  ┌──────▼───────┐
+                  │  Traffic LB  │  │  Monitoring  │
+                  └──────────────┘  └──────────────┘`,
+    flow: [
+      { step: 1, action: "Canary Deployment", detail: "New version to 2% of instances. Traffic router sends 2% requests to canary. Metrics monitored for 15 min. Degradation > threshold → auto-rollback.", system: "ArgoCD/Spinnaker" },
+      { step: 2, action: "Gradual Rollout", detail: "If canary passes: 2% → 10% → 25% → 50% → 100%. Each stage has bake time. Feature flags for new code paths.", system: "Traffic Router" },
+      { step: 3, action: "Anomaly Detection", detail: "Canary vs baseline: error rate > 2x for 5 min → rollback. Checks: HTTP 5xx, latency p99, business metrics, JVM metrics.", system: "Canary Analyzer" },
+      { step: 4, action: "Instant Rollback", detail: "All traffic back to blue version. <30 seconds (LB config change). Blue still running. In-flight requests drain gracefully.", system: "Load Balancer" },
+      { step: 5, action: "Safe DB Migrations", detail: "Always backward-compatible. Never rename/drop column in one release. Expand-Contract pattern: add new → backfill → use new → drop old.", system: "Flyway" }
+    ],
+    keyPatterns: [
+      { pattern: "Blue-Green + Canary", why: "Blue-green: instant rollback. Canary: early detection with minimal blast radius. Combined: best of both." },
+      { pattern: "Expand-Contract Migrations", why: "Phase 1: Add column, write to both. Phase 2: Backfill. Phase 3 (next release): Read from new, drop old. Each phase independently deployable." },
+      { pattern: "Feature Flags", why: "Decouple deployment from release. New code behind flag → deploy → enable for 1% → monitor → enable all. Disable = instant, no deployment." }
+    ],
+    interviewQA: [
+      { q: "How handle in-flight requests during rollback?", a: "Graceful shutdown: 1) LB stops new requests to canary, 2) SIGTERM sent, 3) Finish in-flight (30s drain), 4) SIGKILL. For Kafka consumers: pause, complete current batch, commit offset. No message loss." }
+    ],
+    javaSnippet: `@RestController @RequestMapping("/internal")
+public class HealthController {
+    @GetMapping("/health")
+    public HealthResponse health() {
+        return HealthResponse.builder().status("UP")
+            .version(buildProperties.getVersion())
+            .commitHash(gitProperties.getShortCommitId())
+            .uptime(runtimeMxBean.getUptime()).build();
+    }
+
+    @GetMapping("/canary-metrics")
+    public CanaryMetrics canaryMetrics() {
+        return CanaryMetrics.builder()
+            .errorRate(getRate("http.server.errors"))
+            .p99Latency(getPercentile("http.server.duration", 0.99))
+            .paymentSuccessRate(getRate("payment.success") / getRate("payment.total"))
+            .jvmHeapUsed(getGauge("jvm.memory.used")).build();
+    }
+}
+
+// Graceful shutdown
+@Configuration
+public class GracefulShutdownConfig {
+    @EventListener(ContextClosedEvent.class)
+    public void onShutdown() {
+        log.info("Graceful shutdown initiated");
+        serviceRegistry.deregister();     // Deregister from discovery
+        Thread.sleep(5000);               // Wait for LB to stop traffic
+        log.info("Draining in-flight.."); // Spring handles drain via server.shutdown=graceful
+    }
+}`
+  },
+  {
+    id: "fraud-detection",
+    category: "Security & Compliance",
+    title: "Real-Time Fraud Detection Pipeline",
+    companies: ["Stripe", "Razorpay", "PayPal"],
+    difficulty: "Expert",
+    icon: "🛡️",
+    summary: "How payment platforms detect fraud in real-time using rules engines + ML models, scoring every transaction in <100ms.",
+    problem: "500K transactions/day, ~0.5% fraudulent. Must score every transaction in <100ms, block high-risk, flag medium-risk, minimize false positives, adapt to new patterns.",
+    architecture: `┌──────────────┐  ┌──────────────┐  ┌──────────────┐
+│  Transaction │─▶│  Rules       │─▶│  ML Scoring  │
+└──────────────┘  │  Engine      │  │  Service     │
+                  └──────────────┘  └──────┬───────┘
+                                           │
+                                    ┌──────▼───────┐
+                                    │  Decision    │
+                                    │  Engine      │
+                                    └──────┬───────┘
+                           ┌───────────────┼──────────┐
+                    ┌──────▼──┐   ┌────────▼──┐  ┌───▼──────┐
+                    │ APPROVE │   │  REVIEW   │  │  BLOCK   │
+                    └─────────┘   └───────────┘  └──────────┘`,
+    flow: [
+      { step: 1, action: "Feature Extraction", detail: "Enrich with: user history, device fingerprint, behavioral signals, payment instrument, velocity checks. Pre-computed in Redis feature store for <2ms reads.", system: "Feature Store" },
+      { step: 2, action: "Rules Engine (Fast Path)", detail: "Deterministic rules <5ms: block known fraud IPs, >5 txns/hour same card, order > 10x average, known fraudster device. Catches ~60% of fraud.", system: "Rules Engine" },
+      { step: 3, action: "ML Scoring", detail: "XGBoost model, ~150 features. Output: fraud probability 0-1. p99 < 50ms. Retrained weekly. Served via SageMaker.", system: "ML Service" },
+      { step: 4, action: "Decision", detail: "Score < 0.3 → APPROVE. 0.3-0.7 → REVIEW (manual/OTP). > 0.7 → BLOCK. Thresholds tuned: false positive rate < 2%.", system: "Decision Engine" },
+      { step: 5, action: "Feedback Loop", detail: "Chargebacks + manual review decisions feed training data. Model performance monitored. Emergency retrain if fraud pattern shifts.", system: "ML Pipeline" }
+    ],
+    keyPatterns: [
+      { pattern: "Two-Layer (Rules + ML)", why: "Rules: known patterns, instant, explainable. ML: novel patterns, higher recall. Combined > either alone." },
+      { pattern: "Feature Store", why: "Pre-computed rolling aggregates in Redis. Computing '30-day avg order value' at txn time too slow." },
+      { pattern: "Shadow Mode", why: "New model scores but doesn't affect decisions. Compare vs production over 1 week. Zero-risk deployment." }
+    ],
+    interviewQA: [
+      { q: "How handle cold start for new users?", a: "1) Rely on device fingerprint + IP reputation (shared signals), 2) Stricter thresholds (approve at 0.2 not 0.3), 3) Allow small first txn, OTP for larger, 4) Verified channel (Google Sign-In) grants higher trust. After 3-5 transactions, model has enough data." }
+    ],
+    javaSnippet: `@Service
+public class FraudDetectionService {
+    public FraudDecision evaluate(Transaction txn) {
+        FraudFeatures features = featureStore.getFeatures(
+            txn.getUserId(), txn.getDeviceId(), txn.getPaymentMethod());
+        
+        // Rules engine (fast path <5ms)
+        RuleResult ruleResult = rulesEngine.evaluate(txn, features);
+        if (ruleResult.isBlocked()) {
+            recordDecision(txn, FraudDecision.BLOCKED, "RULE:" + ruleResult.getTriggeredRule());
+            return FraudDecision.blocked(ruleResult.getReason());
+        }
+        
+        // ML scoring (<50ms)
+        double mlScore = mlClient.score(features.toFeatureVector());
+        
+        FraudDecision decision;
+        if (mlScore < 0.3) decision = FraudDecision.approved();
+        else if (mlScore < 0.7) decision = FraudDecision.review(mlScore);
+        else decision = FraudDecision.blocked("High fraud score: " + mlScore);
+        
+        recordDecision(txn, decision, "ML_SCORE:" + mlScore);
+        featureStore.incrementVelocity(txn.getUserId(), txn.getCardHash());
+        return decision;
+    }
+}`
+  },
+  {
+    id: "pricing-promotions",
+    category: "E-commerce Core",
+    title: "Dynamic Pricing & Promotions Engine",
+    companies: ["Amazon", "Uber", "Flipkart", "Swiggy"],
+    difficulty: "Hard",
+    icon: "💲",
+    summary: "How platforms manage complex pricing waterfall, stacking promotions, coupon validation, and dynamic surge pricing in <50ms.",
+    problem: "Customer with 10% coupon buys product on 20% platform sale, pays with HDFC card (5% off). Must calculate correct price, enforce stacking rules, all in <50ms per cart view.",
+    architecture: `┌──────────────┐  ┌──────────────┐  ┌──────────────┐
+│  Seller      │  │  Platform    │  │  User        │
+│  Base Price  │  │  Promotions  │  │  Coupons     │
+└──────┬───────┘  └──────┬───────┘  └──────┬───────┘
+       └─────────────────┼─────────────────┘
+                         │
+                  ┌──────▼───────┐
+                  │  Pricing     │
+                  │  Engine      │
+                  └──────┬───────┘
+              ┌──────────┼──────────┐
+        ┌─────▼───┐ ┌───▼────┐ ┌───▼──────┐
+        │Cart     │ │Payment │ │Loyalty   │
+        │Price    │ │Offers  │ │Points    │
+        └─────────┘ └────────┘ └──────────┘`,
+    flow: [
+      { step: 1, action: "Price Waterfall", detail: "MRP → Seller Price → Platform Discount → Coupon → Bank Offer → Loyalty Points. Stacking rules configured: Platform + Coupon = yes. Two coupons = no. Max 40% of MRP.", system: "Pricing Engine" },
+      { step: 2, action: "Promotion Rules", detail: "Rules like 'Buy 2 get 1 free on footwear where brand IN (Nike) and cart > 3000'. Cached in Redis. Greedy algorithm selects best non-conflicting set.", system: "Rules Engine" },
+      { step: 3, action: "Coupon Validation", detail: "Constraints: global usage limit (atomic INCR in Redis), per-user limit, min cart value, date range, category. All must pass.", system: "Coupon Service" },
+      { step: 4, action: "Dynamic/Surge Pricing", detail: "Quick-commerce: demand 3x normal → 1.3x delivery fee. Capped at 2x, disclosed. Locked once order placed.", system: "Dynamic Pricing" },
+      { step: 5, action: "Price Lock & Audit", detail: "Price locked for session (15-min TTL). All calculations logged for audit and reconciliation.", system: "Price Lock" }
+    ],
+    keyPatterns: [
+      { pattern: "Price Waterfall", why: "Deterministic ordering prevents ambiguity. Each level's output is next level's input. Auditable and configurable." },
+      { pattern: "Atomic Coupon Counter", why: "INCR coupon:SAVE20:used → if > limit, reject. Same pattern as flash sale inventory." },
+      { pattern: "Pre-computed Eligibility", why: "Background job pre-computes eligible promotions per product. At cart time, just intersect. O(n) instead of O(n*m)." }
+    ],
+    interviewQA: [
+      { q: "How prevent promotion abuse (multi-account new-user coupons)?", a: "1) Device fingerprinting, 2) OTP-verified phone uniqueness, 3) Address clustering, 4) Payment instrument linking across accounts, 5) Behavioral ML. Combined with limits: new-user coupon ≤ ₹200, min cart value. Makes abuse economically unattractive." }
+    ],
+    javaSnippet: `@Service
+public class PricingEngine {
+    public PricingResult calculate(Cart cart, PricingContext ctx) {
+        PricingResult result = new PricingResult();
+        for (CartItem item : cart.getItems()) {
+            ItemPricing pricing = new ItemPricing();
+            BigDecimal price = item.getSellerPrice();
+            pricing.setSellerDiscount(item.getMrp().subtract(price));
+            
+            // Platform promotions
+            List<Promotion> applicable = promotionEngine.findApplicable(item, ctx.getUserSegment());
+            Promotion best = selectBestPromotion(applicable, price);
+            if (best != null) {
+                BigDecimal discount = best.calculateDiscount(price);
+                price = price.subtract(discount);
+                pricing.setPlatformDiscount(discount);
+            }
+            
+            // Coupon (check stacking rules)
+            if (ctx.getCouponCode() != null) {
+                CouponResult coupon = couponService.validate(ctx.getCouponCode(), cart, ctx.getUserId());
+                if (coupon.isValid() && canStack(best, coupon)) {
+                    BigDecimal couponDisc = coupon.calculateDiscount(price);
+                    price = price.subtract(couponDisc);
+                    pricing.setCouponDiscount(couponDisc);
+                }
+            }
+            
+            // Max discount cap (40% MRP)
+            BigDecimal maxDisc = item.getMrp().multiply(new BigDecimal("0.40"));
+            if (item.getMrp().subtract(price).compareTo(maxDisc) > 0)
+                price = item.getMrp().subtract(maxDisc);
+            
+            pricing.setFinalPrice(price);
+            result.addItemPricing(item.getId(), pricing);
+        }
+        taxService.calculateGST(result);
+        priceLockService.lock(cart.getId(), result, Duration.ofMinutes(15));
+        return result;
+    }
+}`
+  },
+  {
+    id: "reconciliation",
+    category: "Order & Payment",
+    title: "Payment Reconciliation & Settlement",
+    companies: ["Razorpay", "Stripe", "Amazon"],
+    difficulty: "Expert",
+    icon: "💰",
+    summary: "How platforms reconcile millions of daily transactions with payment gateways and settle funds to sellers accurately.",
+    problem: "2M transactions/day across 3 gateways. Each settles T+2 days. Must match every payment with order, detect discrepancies, calculate seller payouts after commissions, handle cross-boundary refunds.",
+    architecture: `┌──────────┐  ┌──────────┐  ┌──────────┐
+│ Razorpay │  │  PayU    │  │  Stripe  │
+│  File    │  │  File    │  │  File    │
+└────┬─────┘  └────┬─────┘  └────┬─────┘
+     └──────────────┼──────────────┘
+                    │
+             ┌──────▼───────┐
+             │  Recon       │
+             │  Engine      │
+             └──────┬───────┘
+        ┌───────────┼───────────┐
+   ┌────▼────┐ ┌────▼────┐ ┌───▼─────────┐
+   │ Matched │ │ Discr.  │ │ Seller      │
+   └─────────┘ └─────────┘ │ Settlement  │
+                            └─────────────┘`,
+    flow: [
+      { step: 1, action: "File Ingestion", detail: "Daily settlement CSV files from gateways. Normalized into unified format. Scheduled 6 AM.", system: "Ingestion Service" },
+      { step: 2, action: "Three-Way Matching", detail: "Match across: our DB, gateway record, bank settlement. Match on gateway_txn_id + amount. Results: MATCHED, MISMATCH, MISSING.", system: "Recon Engine" },
+      { step: 3, action: "Discrepancy Handling", detail: "Auto-resolve where possible. Missing in gateway → API check. Amount mismatch → usually fees. Missing in our DB → orphan payment, auto-refund. Unresolved → finance team.", system: "Resolver" },
+      { step: 4, action: "Seller Payout", detail: "Payout = Order - Commission - Gateway fee - TDS. Refunds deducted from next cycle. Min threshold ₹100.", system: "Settlement Engine" }
+    ],
+    keyPatterns: [
+      { pattern: "Idempotent Reconciliation", why: "Re-running on same file = same results. Batch_id uniqueness. Transactions upserted. Safe retries." },
+      { pattern: "Double-Entry Bookkeeping", why: "Every money movement: debit + credit. Total debits = total credits always. Makes audit straightforward." },
+      { pattern: "T+N Settlement Awareness", why: "Payment captured today settles T+2. Refunds between capture and settlement handled differently. Track lifecycle: CAPTURED → SETTLED → PAID_OUT." }
+    ],
+    interviewQA: [
+      { q: "Refund for unsettled payment?", a: "If before settlement: cancel capture with gateway, money never moves. If after settlement: refund from our account, deduct from seller's next payout. Negative balance → recovery from future payouts." }
+    ],
+    javaSnippet: `@Service
+public class ReconciliationService {
+    public ReconReport reconcile(String batchId, LocalDate date) {
+        Map<String, Transaction> ourTxns = transactionRepo.findByDate(date).stream()
+            .collect(Collectors.toMap(Transaction::getGatewayTxnId, Function.identity()));
+        Map<String, GatewaySettlement> gwTxns = settlementFileRepo.findByBatch(batchId).stream()
+            .collect(Collectors.toMap(GatewaySettlement::getTxnId, Function.identity()));
+        
+        ReconReport report = new ReconReport(batchId);
+        
+        for (var entry : ourTxns.entrySet()) {
+            GatewaySettlement gw = gwTxns.get(entry.getKey());
+            if (gw == null) report.addDiscrepancy(Discrepancy.missingInGateway(entry.getValue()));
+            else if (!entry.getValue().getAmount().equals(gw.getNetAmount()))
+                report.addDiscrepancy(Discrepancy.amountMismatch(entry.getValue(), gw));
+            else report.addMatched(MatchedTransaction.of(entry.getValue(), gw));
+            gwTxns.remove(entry.getKey());
+        }
+        
+        // Remaining = missing in our system
+        gwTxns.values().forEach(gw -> report.addDiscrepancy(Discrepancy.missingInOurs(gw)));
+        reconReportRepo.save(report);
+        autoResolver.process(report);
+        return report;
+    }
+}`
+  },
+  {
+    id: "incident-management",
+    category: "Leadership",
+    title: "Production Incident Management (Lead)",
+    companies: ["Google", "Amazon", "Uber", "Netflix"],
+    difficulty: "Medium",
+    icon: "🚨",
+    summary: "How senior/lead engineers manage production incidents: detection, war room coordination, mitigation, stakeholder communication, and postmortem.",
+    problem: "2 AM: 'Checkout success rate dropped from 99.5% to 85%'. 500 orders/min failing. Multiple possible causes. Must: triage, coordinate teams, mitigate fast, communicate to stakeholders, prevent recurrence.",
+    architecture: `┌──────────────┐  ┌──────────────┐  ┌──────────────┐
+│  Monitoring  │─▶│  PagerDuty   │─▶│  On-Call Lead │
+└──────────────┘  └──────────────┘  └──────┬───────┘
+                                           │
+                  ┌──────────────┐  ┌──────▼───────┐
+                  │  War Room    │◀─│  Incident    │
+                  │  (Slack)     │  │  Commander   │
+                  └──────────────┘  └──────────────┘`,
+    flow: [
+      { step: 1, action: "Detection (0-5 min)", detail: "Check dashboards. Scope: all users or segment? Severity: SEV1 (>10% users), SEV2 (<10%), SEV3 (non-critical).", system: "Monitoring + IC" },
+      { step: 2, action: "War Room (5-15 min)", detail: "SEV1 → Slack channel. Page team leads. Assign roles: IC (you), Comms Lead, Technical Leads. Divide investigation: 'Payment team: gateway. Checkout: deploys. Infra: DB/Redis.'", system: "IC" },
+      { step: 3, action: "Investigation (15-30 min)", detail: "Parallel debugging: recent deploys? dependency health? new error patterns? infrastructure metrics? IC collects updates every 5 min.", system: "All Teams" },
+      { step: 4, action: "Mitigation First", detail: "RESTORE SERVICE first, root cause later. Common: rollback deploy, restart instances, scale up, circuit breaker, feature flag disable, region failover.", system: "IC + Leads" },
+      { step: 5, action: "Communication", detail: "Every 15 min: impact, root cause status, ETA. To: eng leadership, product, customer support.", system: "Comms Lead" },
+      { step: 6, action: "Postmortem (within 48h)", detail: "Blameless. Timeline, impact, root cause, what worked, what didn't, action items with owners. Focus on process, not people.", system: "IC + All" }
+    ],
+    keyPatterns: [
+      { pattern: "Incident Commander", why: "One person coordinates, doesn't debug. Clear authority reduces MTTR. Prevents everyone investigating same thing." },
+      { pattern: "Rollback-First Mentality", why: "Deploy in last 2 hours + can rollback → DO IT. Rollback: 2 min. Debug in production: unknown. The math is clear." },
+      { pattern: "Blameless Postmortem", why: "People hide mistakes if blamed. 'CI didn't catch regression' → add test. Every incident is a system failure, not a people failure." }
+    ],
+    interviewQA: [
+      { q: "Tell me about a production incident you managed.", a: "STAR framework: Situation: checkout success dropped to 85%. Task: IC for SEV1, ~500 orders/min affected. Action: triaged → payment-specific. War room → payment team found Razorpay cert expired at midnight. Decided to failover to PayU via feature flag. Restored 95% in 3 min. Result: 12 min degradation, ~2K affected orders auto-retried. Postmortem: automated cert expiry monitoring." },
+      { q: "How prioritize fix vs mitigate?", a: "Always mitigate first. If restore possible in <5 min with known action → do it immediately. Root cause AFTER service restored. Exception: if mitigation itself is risky." }
+    ],
+    javaSnippet: `// Business health check for monitoring
+@Component
+public class CheckoutHealthIndicator implements HealthIndicator {
+    private static final double SUCCESS_THRESHOLD = 0.95;
+    private static final double P99_THRESHOLD_MS = 3000;
+
+    @Override
+    public Health health() {
+        double successRate = calculateSuccessRate();
+        double p99 = getP99Latency();
+        
+        Health.Builder builder = (successRate > SUCCESS_THRESHOLD && p99 < P99_THRESHOLD_MS)
+            ? Health.up() : Health.down();
+        
+        return builder
+            .withDetail("successRate", String.format("%.2f%%", successRate * 100))
+            .withDetail("p99LatencyMs", p99)
+            .withDetail("ordersPerMinute", getOrderRate())
+            .withDetail("lastDeployment", getLastDeploymentInfo())
+            .build();
+    }
+    // Alert: IF checkout_success_rate < 95% FOR 3 min → SEV1
+    // Alert: IF checkout_p99 > 3000ms FOR 5 min → SEV2
+}`
+  }
+];
+
+const CATEGORIES = [
+  { id: "all", label: "All Cases", icon: "📚" },
+  { id: "Order & Payment", label: "Order & Payment", icon: "💳" },
+  { id: "Inventory & Concurrency", label: "Inventory", icon: "📦" },
+  { id: "Product Catalog", label: "Catalog", icon: "🗂️" },
+  { id: "Reliability & Production", label: "Reliability", icon: "⚙️" },
+  { id: "Security & Compliance", label: "Security", icon: "🔒" },
+  { id: "E-commerce Core", label: "Core", icon: "🛍️" },
+  { id: "Leadership", label: "Leadership", icon: "👔" }
+];
+
+const DIFFICULTY_COLORS = {
+  Medium: { bg: "#1a3a2a", text: "#4ade80", border: "#16a34a" },
+  Hard: { bg: "#3a2a1a", text: "#fbbf24", border: "#d97706" },
+  Expert: { bg: "#3a1a1a", text: "#f87171", border: "#dc2626" }
+};
+
+const {useState, useCallback} = React;
+
+function TabBtn({active,onClick,children}){
+  return React.createElement('button',{onClick,style:{padding:"10px 16px",background:active?"#1e293b":"transparent",color:active?"#f1f5f9":"#64748b",border:"none",borderBottom:active?"2px solid #3b82f6":"2px solid transparent",cursor:"pointer",fontSize:"13px",fontWeight:active?"700":"500",fontFamily:"'JetBrains Mono',monospace",whiteSpace:"nowrap",transition:"all 0.15s"}},children);
+}
+
+function CodeBlock({code,title}){
+  const [c,setC]=useState(false);
+  return React.createElement('div',{style:{borderRadius:"10px",overflow:"hidden",border:"1px solid #1e293b"}},
+    React.createElement('div',{style:{background:"#0f172a",padding:"8px 16px",display:"flex",justifyContent:"space-between",alignItems:"center",borderBottom:"1px solid #1e293b"}},
+      React.createElement('span',{style:{color:"#94a3b8",fontSize:"12px",fontFamily:"'JetBrains Mono',monospace"}},title),
+      React.createElement('button',{onClick:()=>{navigator.clipboard.writeText(code);setC(true);setTimeout(()=>setC(false),2000)},style:{background:c?"#16a34a":"#1e293b",color:c?"#fff":"#94a3b8",border:"none",padding:"4px 12px",borderRadius:"6px",fontSize:"11px",cursor:"pointer",fontFamily:"'JetBrains Mono',monospace",transition:"all 0.2s"}},c?"✓ Copied":"Copy")
+    ),
+    React.createElement('pre',{style:{background:"#020617",color:"#e2e8f0",padding:"16px",margin:0,overflow:"auto",fontSize:"12px",lineHeight:"1.5",fontFamily:"'JetBrains Mono',monospace",maxHeight:"480px"}},
+      React.createElement('code',null,code))
+  );
+}
+
+function QA({qa,i}){
+  const [s,setS]=useState(false);
+  return React.createElement('div',{style:{background:"#0c1222",border:"1px solid #1e293b",borderRadius:"10px",padding:"16px",marginBottom:"12px"}},
+    React.createElement('div',{onClick:()=>setS(!s),style:{cursor:"pointer",display:"flex",justifyContent:"space-between",gap:"12px"}},
+      React.createElement('div',{style:{display:"flex",gap:"10px",flex:1}},
+        React.createElement('span',{style:{color:"#f87171",fontWeight:"800",fontFamily:"'JetBrains Mono',monospace",fontSize:"13px",flexShrink:0}},"Q"+(i+1)+"."),
+        React.createElement('p',{style:{color:"#f1f5f9",fontSize:"14px",fontWeight:"600",margin:0,lineHeight:"1.5"}},qa.q)
+      ),
+      React.createElement('span',{style:{color:"#64748b",transform:s?"rotate(180deg)":"none",transition:"transform 0.2s",flexShrink:0}},"▼")
+    ),
+    s && React.createElement('div',{style:{marginTop:"12px",paddingTop:"12px",borderTop:"1px solid #1e293b",display:"flex",gap:"10px"}},
+      React.createElement('span',{style:{color:"#4ade80",fontWeight:"800",fontFamily:"'JetBrains Mono',monospace",fontSize:"13px",flexShrink:0}},"A."),
+      React.createElement('p',{style:{color:"#cbd5e1",fontSize:"13px",lineHeight:"1.8",margin:0}},qa.a)
+    )
+  );
+}
+
+function FlowStep({s,i}){
+  return React.createElement('div',{style:{display:"flex",gap:"16px",marginBottom:"20px",position:"relative"}},
+    React.createElement('div',{style:{width:"38px",height:"38px",borderRadius:"50%",background:"linear-gradient(135deg,#3b82f6,#8b5cf6)",display:"flex",alignItems:"center",justifyContent:"center",color:"#fff",fontWeight:"800",fontSize:"13px",fontFamily:"'JetBrains Mono',monospace",flexShrink:0,zIndex:1}},s.step),
+    React.createElement('div',{style:{background:"#0c1222",border:"1px solid #1e293b",borderRadius:"10px",padding:"14px",flex:1}},
+      React.createElement('div',{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"6px",flexWrap:"wrap",gap:"6px"}},
+        React.createElement('h4',{style:{color:"#f1f5f9",fontSize:"14px",fontWeight:"700",margin:0,fontFamily:"'Space Grotesk',sans-serif"}},s.action),
+        React.createElement('span',{style:{background:"#1e293b",color:"#38bdf8",padding:"2px 8px",borderRadius:"12px",fontSize:"10px",fontFamily:"'JetBrains Mono',monospace",fontWeight:"600"}},s.system)
+      ),
+      React.createElement('p',{style:{color:"#94a3b8",fontSize:"13px",lineHeight:"1.7",margin:0}},s.detail)
+    )
+  );
+}
+
+function Pattern({p}){
+  return React.createElement('div',{style:{background:"#0c1222",border:"1px solid #1e293b",borderRadius:"10px",padding:"16px",marginBottom:"12px"}},
+    React.createElement('div',{style:{display:"flex",alignItems:"center",gap:"8px",marginBottom:"8px"}},
+      React.createElement('div',{style:{width:"8px",height:"8px",borderRadius:"50%",background:"#3b82f6"}}),
+      React.createElement('h4',{style:{color:"#fbbf24",fontSize:"13px",fontWeight:"700",margin:0,fontFamily:"'JetBrains Mono',monospace"}},p.pattern)
+    ),
+    React.createElement('p',{style:{color:"#94a3b8",fontSize:"13px",lineHeight:"1.7",margin:"0 0 0 16px"}},p.why)
+  );
+}
+
+function Detail({cs}){
+  const [tab,setTab]=useState("overview");
+  const d=DIFFICULTY_COLORS[cs.difficulty];
+  const tabs=[{id:"overview",l:"🎯 Problem"},{id:"arch",l:"🏗️ Architecture"},{id:"flow",l:"⚡ Flow"},{id:"pat",l:"🧩 Patterns"},{id:"qa",l:"💬 Q&A"},{id:"code",l:"☕ Code"}];
+
+  let content=null;
+  if(tab==="overview"){
+    content=React.createElement('div',null,
+      React.createElement('div',{style:{background:"#0c1222",border:"1px solid #1e293b",borderRadius:"10px",padding:"18px",marginBottom:"16px"}},
+        React.createElement('h3',{style:{color:"#f87171",fontSize:"12px",fontWeight:"700",margin:"0 0 10px",fontFamily:"'JetBrains Mono',monospace",textTransform:"uppercase",letterSpacing:"1px"}},"⚠️ THE PROBLEM"),
+        React.createElement('p',{style:{color:"#cbd5e1",fontSize:"14px",lineHeight:"1.8",margin:0}},cs.problem)
+      ),
+      React.createElement('div',{style:{background:"#0c1222",border:"1px solid #1e293b",borderRadius:"10px",padding:"18px"}},
+        React.createElement('h3',{style:{color:"#3b82f6",fontSize:"12px",fontWeight:"700",margin:"0 0 10px",fontFamily:"'JetBrains Mono',monospace",textTransform:"uppercase",letterSpacing:"1px"}},"📋 SUMMARY"),
+        React.createElement('p',{style:{color:"#cbd5e1",fontSize:"14px",lineHeight:"1.8",margin:0}},cs.summary)
+      )
+    );
+  } else if(tab==="arch"){
+    content=React.createElement('div',{style:{background:"#020617",border:"1px solid #1e293b",borderRadius:"10px",padding:"20px",overflow:"auto"}},
+      React.createElement('pre',{style:{color:"#38bdf8",fontFamily:"'JetBrains Mono',monospace",fontSize:"12px",lineHeight:"1.5",margin:0,whiteSpace:"pre"}},cs.architecture)
+    );
+  } else if(tab==="flow"){
+    content=React.createElement('div',{style:{position:"relative"}},
+      React.createElement('div',{style:{position:"absolute",left:"19px",top:"10px",bottom:"10px",width:"2px",background:"linear-gradient(to bottom,#3b82f6,#8b5cf6)",borderRadius:"2px"}}),
+      cs.flow.map((s,i)=>React.createElement(FlowStep,{key:i,s,i}))
+    );
+  } else if(tab==="pat"){
+    content=React.createElement('div',null,cs.keyPatterns.map((p,i)=>React.createElement(Pattern,{key:i,p})));
+  } else if(tab==="qa"){
+    content=React.createElement('div',null,cs.interviewQA.map((qa,i)=>React.createElement(QA,{key:i,qa,i})));
+  } else if(tab==="code"){
+    content=React.createElement('div',null,
+      React.createElement('p',{style:{color:"#64748b",fontSize:"12px",margin:"0 0 12px",fontFamily:"'JetBrains Mono',monospace"}},"Spring Boot production pattern"),
+      React.createElement(CodeBlock,{code:cs.javaSnippet,title:cs.title+" — Java"})
+    );
+  }
+
+  return React.createElement('div',{style:{height:"100%",display:"flex",flexDirection:"column"}},
+    React.createElement('div',{style:{padding:"20px 24px 0",borderBottom:"1px solid #1e293b",flexShrink:0}},
+      React.createElement('div',{style:{display:"flex",alignItems:"center",gap:"12px",marginBottom:"6px"}},
+        React.createElement('span',{style:{fontSize:"28px"}},cs.icon),
+        React.createElement('div',null,
+          React.createElement('h2',{style:{color:"#f1f5f9",fontSize:"20px",fontWeight:"800",margin:0,fontFamily:"'Space Grotesk',sans-serif"}},cs.title),
+          React.createElement('div',{style:{display:"flex",gap:"6px",marginTop:"6px",flexWrap:"wrap"}},
+            React.createElement('span',{style:{background:d.bg,color:d.text,border:"1px solid "+d.border,padding:"1px 8px",borderRadius:"12px",fontSize:"10px",fontWeight:"700",fontFamily:"'JetBrains Mono',monospace"}},cs.difficulty),
+            ...cs.companies.map(c=>React.createElement('span',{key:c,style:{background:"#1e293b",color:"#94a3b8",padding:"1px 8px",borderRadius:"4px",fontSize:"10px",fontFamily:"'JetBrains Mono',monospace"}},c))
+          )
+        )
+      ),
+      React.createElement('div',{style:{display:"flex",overflowX:"auto",marginTop:"14px"}},
+        tabs.map(t=>React.createElement(TabBtn,{key:t.id,active:tab===t.id,onClick:()=>setTab(t.id)},t.l))
+      )
+    ),
+    React.createElement('div',{style:{flex:1,overflow:"auto",padding:"20px 24px"}},content)
+  );
+}
+
+function CaseCard({cs,onClick,isSel}){
+  const d=DIFFICULTY_COLORS[cs.difficulty];
+  return React.createElement('div',{onClick,style:{background:isSel?"#1e293b":"#0f172a",border:isSel?"2px solid #3b82f6":"2px solid #1e293b",borderRadius:"10px",padding:"14px",cursor:"pointer",marginBottom:"8px",transition:"border-color 0.2s"}},
+    React.createElement('div',{style:{display:"flex",justifyContent:"space-between",marginBottom:"8px"}},
+      React.createElement('span',{style:{fontSize:"22px"}},cs.icon),
+      React.createElement('span',{style:{background:d.bg,color:d.text,border:"1px solid "+d.border,padding:"1px 8px",borderRadius:"12px",fontSize:"10px",fontWeight:"700",fontFamily:"'JetBrains Mono',monospace"}},cs.difficulty)
+    ),
+    React.createElement('h3',{style:{color:"#f1f5f9",fontSize:"14px",fontWeight:"700",margin:"0 0 6px",fontFamily:"'Space Grotesk',sans-serif"}},cs.title),
+    React.createElement('p',{style:{color:"#64748b",fontSize:"11px",margin:"0 0 8px",lineHeight:"1.4",display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical",overflow:"hidden"}},cs.summary),
+    React.createElement('div',{style:{display:"flex",flexWrap:"wrap",gap:"3px"}},
+      ...cs.companies.slice(0,3).map(c=>React.createElement('span',{key:c,style:{background:"#1e293b",color:"#94a3b8",padding:"1px 6px",borderRadius:"3px",fontSize:"10px",fontFamily:"'JetBrains Mono',monospace"}},c))
+    )
+  );
+}
+
+function App(){
+  const [cat,setCat]=useState("all");
+  const [sel,setSel]=useState(null);
+  const [vis,setVis]=useState(new Set());
+  const [q,setQ]=useState("");
+
+  const filtered=CASE_STUDIES.filter(cs=>{
+    const cm=cat==="all"||cs.category===cat;
+    const sm=!q||cs.title.toLowerCase().includes(q.toLowerCase())||cs.summary.toLowerCase().includes(q.toLowerCase())||cs.companies.some(c=>c.toLowerCase().includes(q.toLowerCase()));
+    return cm&&sm;
+  });
+
+  const pick=useCallback((cs)=>{setSel(cs);setVis(p=>{const n=new Set(p);n.add(cs.id);return n})},[]);
+  const pct=Math.round((vis.size/CASE_STUDIES.length)*100);
+
+  return React.createElement('div',{style:{fontFamily:"'Inter',sans-serif",background:"#020617",color:"#e2e8f0",height:"100vh",display:"flex",flexDirection:"column",overflow:"hidden"}},
+    // Header
+    React.createElement('header',{style:{background:"linear-gradient(135deg,#0f172a,#1e1b4b)",borderBottom:"1px solid #1e293b",padding:"14px 20px",flexShrink:0}},
+      React.createElement('div',{style:{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:"10px"}},
+        React.createElement('div',null,
+          React.createElement('h1',{style:{fontSize:"18px",fontWeight:"800",margin:0,fontFamily:"'Space Grotesk',sans-serif",background:"linear-gradient(135deg,#60a5fa,#a78bfa,#38bdf8)",WebkitBackgroundClip:"text",WebkitTextFillColor:"transparent"}},"⚙️ E-Commerce Engineering Playbook"),
+          React.createElement('p',{style:{color:"#475569",fontSize:"11px",margin:"2px 0 0",fontFamily:"'JetBrains Mono',monospace"}},"Production patterns from Amazon, Flipkart, Swiggy, Uber & more")
+        ),
+        React.createElement('span',{style:{background:"#1e293b",color:"#94a3b8",padding:"4px 12px",borderRadius:"6px",fontSize:"11px",fontFamily:"'JetBrains Mono',monospace"}},CASE_STUDIES.length+" Cases • Java / Spring Boot")
+      )
+    ),
+    // Body
+    React.createElement('div',{style:{flex:1,display:"flex",overflow:"hidden"}},
+      // Sidebar
+      React.createElement('div',{style:{width:"320px",minWidth:"320px",borderRight:"1px solid #1e293b",display:"flex",flexDirection:"column",background:"#0a0f1a"}},
+        // Search
+        React.createElement('div',{style:{padding:"10px 12px",borderBottom:"1px solid #1e293b"}},
+          React.createElement('input',{type:"text",placeholder:"Search cases, companies...",value:q,onChange:e=>setQ(e.target.value),style:{width:"100%",padding:"8px 12px",background:"#0f172a",border:"1px solid #1e293b",borderRadius:"6px",color:"#e2e8f0",fontSize:"12px",fontFamily:"'Inter',sans-serif",outline:"none",boxSizing:"border-box"}})
+        ),
+        // Categories
+        React.createElement('div',{style:{padding:"6px 10px",borderBottom:"1px solid #1e293b",display:"flex",flexWrap:"wrap",gap:"3px"}},
+          ...CATEGORIES.map(c=>React.createElement('button',{key:c.id,onClick:()=>setCat(c.id),style:{padding:"3px 8px",background:cat===c.id?"#1e3a5f":"transparent",color:cat===c.id?"#60a5fa":"#475569",border:cat===c.id?"1px solid #2563eb":"1px solid transparent",borderRadius:"4px",cursor:"pointer",fontSize:"10px",fontFamily:"'JetBrains Mono',monospace",fontWeight:cat===c.id?"700":"500"}},c.icon+" "+c.label))
+        ),
+        // Cards
+        React.createElement('div',{style:{flex:1,overflow:"auto",padding:"8px"}},
+          filtered.map(cs=>React.createElement(CaseCard,{key:cs.id,cs,onClick:()=>pick(cs),isSel:sel?.id===cs.id})),
+          filtered.length===0&&React.createElement('div',{style:{textAlign:"center",padding:"40px 20px",color:"#475569"}},React.createElement('p',{style:{fontSize:"13px"}},"No cases match your search."))
+        ),
+        // Progress
+        React.createElement('div',{style:{padding:"12px 16px",borderTop:"1px solid #1e293b",background:"#0f172a"}},
+          React.createElement('div',{style:{display:"flex",justifyContent:"space-between",marginBottom:"6px"}},
+            React.createElement('span',{style:{color:"#94a3b8",fontSize:"11px",fontFamily:"'JetBrains Mono',monospace"}},"Progress"),
+            React.createElement('span',{style:{color:"#f1f5f9",fontSize:"11px",fontFamily:"'JetBrains Mono',monospace",fontWeight:"700"}},vis.size+"/"+CASE_STUDIES.length+" ("+pct+"%)")
+          ),
+          React.createElement('div',{style:{background:"#1e293b",borderRadius:"4px",height:"5px",overflow:"hidden"}},
+            React.createElement('div',{style:{background:"linear-gradient(90deg,#3b82f6,#8b5cf6)",width:pct+"%",height:"100%",transition:"width 0.5s"}})
+          )
+        )
+      ),
+      // Detail
+      React.createElement('div',{style:{flex:1,overflow:"hidden",background:"#0a0f1a"}},
+        sel ? React.createElement(Detail,{cs:sel,key:sel.id}) :
+        React.createElement('div',{style:{display:"flex",alignItems:"center",justifyContent:"center",height:"100%",textAlign:"center"}},
+          React.createElement('div',null,
+            React.createElement('div',{style:{fontSize:"56px",marginBottom:"16px",opacity:0.5}},"🏗️"),
+            React.createElement('h2',{style:{color:"#475569",fontSize:"20px",fontWeight:"700",margin:"0 0 10px",fontFamily:"'Space Grotesk',sans-serif"}},"Select a Case Study"),
+            React.createElement('p',{style:{color:"#334155",fontSize:"13px",lineHeight:"1.6",maxWidth:"460px",margin:"0 auto"}},"Explore real-world engineering patterns from top e-commerce companies. Each case includes architecture, step-by-step flow, key patterns, interview Q&A, and production Java code."),
+            React.createElement('div',{style:{marginTop:"24px"}},
+              React.createElement('span',{style:{background:"#0f172a",border:"1px solid #1e293b",color:"#64748b",padding:"6px 14px",borderRadius:"6px",fontSize:"11px",fontFamily:"'JetBrains Mono',monospace"}},"Problem → Architecture → Flow → Patterns → Q&A → Code")
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+ReactDOM.render(React.createElement(App),document.getElementById('root'));
+</script>
+</body>
+</html>
